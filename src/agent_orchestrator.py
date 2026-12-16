@@ -633,7 +633,13 @@ def build_policy_agent() -> Agent:
         ),
         tools=[retrieve_warranty_policy],
     )
-
+    # Apply safety guardrails to all nested policy retrievers.
+    _apply_guardrail([
+        returns_retriever,
+        shipping_retriever,
+        warranty_retriever,
+    ])
+  
     @tool
     def search_all_policies(query: str) -> str:
         """
