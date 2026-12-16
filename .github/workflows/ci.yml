@@ -1,0 +1,37 @@
+name: Offline CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile Python source
+        run: python -m compileall -q config.py src infrastructure tests
+      - name: Run offline regression tests
+        run: |
+          set -o pipefail
+          python -m unittest discover -s tests -p 'test_offline.py' -v 2>&1 | tee offline-test-results.txt
+      - name: Archive test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-tests-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: offline-test-results.txt
+          if-no-files-found: warn
+          retention-days: 14
