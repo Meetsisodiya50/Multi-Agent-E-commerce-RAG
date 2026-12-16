@@ -1,7 +1,7 @@
 [
   {
     "name": "default",
-    "account": "[]",
+    "account": "your-account-ID",
     "region": "us-east-1"
   }
 ]
