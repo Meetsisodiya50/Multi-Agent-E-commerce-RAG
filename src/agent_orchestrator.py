@@ -414,7 +414,8 @@ def build_refund_agent() -> Agent:
     1. Call get_inventory_context to get the customer tier and order details.
     2. Decide using the eligibility rules.
     3. ONLY if the decision is Eligible, call initiate_refund with customer_id, order_id and the reason.
-    4. Return the JSON below.
+    4. Treat the tool result as authoritative. If success is false, do not claim a return was initiated; explain the failure and use a null return_reference. If already_initiated is true, report the existing reference rather than claiming a new return.
+    5. Return the JSON below.
 
     Output format:
     {
@@ -457,47 +458,91 @@ def build_refund_agent() -> Agent:
         Returns:
             Confirmation dict with return_reference number and instructions
         """
+        customer_id = (customer_id or "").strip()
+        order_id = (order_id or "").strip()
+        reason = (reason or "").strip()
+        if not customer_id or not order_id or not reason:
+            return {"success": False, "message": "Customer, order and reason are required."}
+
         orders_table = dynamodb.Table(config.ORDERS_TABLE)
-        return_reference = f"RET-{uuid.uuid4().hex[:8].upper()}"
+        customers_table = dynamodb.Table(config.CUSTOMERS_TABLE)
+        key = {"customer_id": customer_id, "order_id": order_id}
+        instructions = (
+            "Print the prepaid return label from Order History, pack the item "
+            "securely and drop it off at any authorized carrier. "
+            "Refunds are processed within 5-7 business days of receiving the return."
+        )
+
+        def existing_return(item):
+            reference = item.get("return_reference")
+            if item.get("status") == "return_initiated" and reference:
+                return {"success": True, "already_initiated": True,
+                        "return_reference": reference, "order_id": order_id,
+                        "instructions": instructions}
+            return None
 
         try:
-            orders_table.update_item(
-                Key={"customer_id": customer_id, "order_id": order_id},
-                UpdateExpression=(
-                    "SET #status = :status, return_reference = :ref, "
-                    "return_reason = :reason, return_initiated_at = :ts"
-                ),
-                ConditionExpression="attribute_exists(order_id)",
-                ExpressionAttributeNames={"#status": "status"},
-                ExpressionAttributeValues={
-                    ":status": "return_initiated",
-                    ":ref": return_reference,
-                    ":reason": reason,
-                    ":ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                },
-            )
-        except ClientError as e:
-            if e.response["Error"]["Code"] == "ConditionalCheckFailedException":
-                return {
-                    "success": False,
-                    "message": f"No order {order_id} found for customer {customer_id}.",
-                }
-            logger.exception(f"Failed to initiate return for order {order_id}")
-            return {
-                "success": False,
-                "message": "The order system is temporarily unavailable. Please try again shortly.",
-            }
+            order = orders_table.get_item(Key=key, ConsistentRead=True).get("Item")
+            customer = customers_table.get_item(
+                Key={"customer_id": customer_id}, ConsistentRead=True
+            ).get("Item")
+            if not order or not customer:
+                return {"success": False, "message": "Order or customer not found."}
 
-        return {
-            "success": True,
-            "return_reference": return_reference,
-            "order_id": order_id,
-            "instructions": (
-                "Print the prepaid return label from Order History, pack the item "
-                "securely and drop it off at any authorized carrier. "
-                "Refunds are processed within 5-7 business days of receiving the return."
-            ),
-        }
+            previous = existing_return(order)
+            if previous:
+                return previous
+            if order.get("status") != "delivered" or "return_reference" in order:
+                return {"success": False, "message": "Order is not eligible for a new return."}
+
+            tier = customer.get("tier")
+            window = {"Standard": 30, "Premium": 60}.get(tier) if isinstance(tier, str) else None
+            if window is None:
+                return {"success": False, "message": "Customer tier could not be verified."}
+            order_date = order.get("order_date")
+            try:
+                age = (date.today() - date.fromisoformat(order_date)).days
+            except (TypeError, ValueError):
+                return {"success": False, "message": "Order date could not be verified."}
+            if not 0 <= age <= window:
+                return {"success": False, "message": "Order is outside the return window or has an invalid date."}
+
+            return_reference = f"RET-{uuid.uuid4().hex[:8].upper()}"
+            try:
+                orders_table.update_item(
+                    Key=key,
+                    UpdateExpression=(
+                        "SET #status = :status, return_reference = :ref, "
+                        "return_reason = :reason, return_initiated_at = :ts"
+                    ),
+                    ConditionExpression=(
+                        "attribute_exists(order_id) AND #status = :delivered "
+                        "AND order_date = :order_date AND attribute_not_exists(return_reference)"
+                    ),
+                    ExpressionAttributeNames={"#status": "status"},
+                    ExpressionAttributeValues={
+                        ":status": "return_initiated",
+                        ":delivered": "delivered",
+                        ":order_date": order_date,
+                        ":ref": return_reference,
+                        ":reason": reason,
+                        ":ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    },
+                )
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+                    raise
+                latest = orders_table.get_item(Key=key, ConsistentRead=True).get("Item", {})
+                return existing_return(latest) or {
+                    "success": False, "message": "Order changed before return initiation. Please recheck eligibility."
+                }
+        except ClientError:
+            logger.exception("Failed to initiate return")
+            return {"success": False, "message": "The order system is temporarily unavailable. Please try again shortly."}
+
+        return {"success": True, "already_initiated": False,
+                "return_reference": return_reference, "order_id": order_id,
+                "instructions": instructions}
 
     return Agent(
             name="RefundAgent",
